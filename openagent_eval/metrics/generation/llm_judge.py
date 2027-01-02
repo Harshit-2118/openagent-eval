@@ -39,6 +39,13 @@ _VERDICT_ARRAY_RE = re.compile(r"(?im)^[ \t]*(?:final[ \t]+)?verdict[ \t]*:[ \t]
 _FENCE_END_RE = re.compile(r"\s*```")
 _SCORE_LABEL_RE = re.compile(r"score\s*[:=]\s*(\d+\.?\d*(?:e[+-]?\d+)?)", re.IGNORECASE)
 _BARE_DECIMAL_RE = re.compile(r"^\s*(\d+\.?\d*)\s*$")
+_ARRAY_STRING_END_RE = re.compile(r'(?:\[|,)\s*"\s*[}\]]\Z')
+_INDEPENDENT_SCORE_RE = re.compile(
+    rf"(?:final\s+)?{_SCORE_LABEL_RE.pattern}(?:\s*\[\d+\])*\s*", re.I
+)
+_INDEPENDENT_VERDICT_RE = re.compile(
+    r"(?:final\s+)?verdict\s*:\s*(?:\[\d+\]\s*)*", re.I
+)
 
 
 def _decode_container(
@@ -59,6 +66,49 @@ def _decode_container(
             raise
         value = decoder.decode(text[start:comma] + close[1])
         return value, close.end()
+
+
+def _broken_array_end(decoder: json.JSONDecoder, text: str, start: int) -> int:
+    """Keep complete evidence values opaque even when separators are damaged."""
+    pos = start + 1
+    while pos < len(text):
+        if text[pos].isspace() or text[pos] in ",|;":
+            pos += 1
+            continue
+        if text[pos] == "]":
+            return pos + 1
+        try:
+            value, end = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            # No reliable way to tell where an unfinished child ends.
+            return len(text)
+
+        pos = end
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if text.startswith("{", pos):
+            raise ValueError("no score: ambiguous object in malformed array")
+
+        # A punctuation-only note could itself be a damaged separator.
+        # Require a new line in that case. Never resume at an arbitrary
+        # object after a label, or at a label followed by more evidence.
+        if pos == end or (
+            isinstance(value, str)
+            and not any(c.isalnum() for c in value)
+            and "\n" not in text[end:pos]
+        ):
+            continue
+        if _INDEPENDENT_SCORE_RE.fullmatch(text, pos):
+            return pos
+        verdict = _INDEPENDENT_VERDICT_RE.match(text, pos)
+        if verdict and text.startswith("{", verdict.end()):
+            try:
+                obj = decoder.decode(text[verdict.end() :])
+            except json.JSONDecodeError:
+                return len(text)
+            if any(key.lower() == "score" for key in obj):
+                return verdict.end()
+    return pos
 
 
 def _fragment_end(text: str, start: int) -> int:
@@ -107,12 +157,6 @@ def _fragment_end(text: str, start: int) -> int:
                 if _OBJECT_START_RE.match(text, i) and (
                     quoted or text[start:i].rstrip()[-1] not in ":,[{"
                 ):
-                    if text[start] == "[" and not quoted:
-                        # A missing separator inside an array does not turn
-                        # its next object into an independent verdict.
-                        raise ValueError(
-                            "no score: ambiguous object in malformed array"
-                        )
                     return i
             if not quoted:
                 depth += 1
@@ -400,12 +444,21 @@ class LLMJudgeMetric(BaseMetric):
                 value, end = _decode_container(decoder, text, start)
             except json.JSONDecodeError:
                 # Mask the entire broken fragment, including nested examples.
-                end = _fragment_end(text, start)
+                end = (
+                    _broken_array_end(decoder, text, start)
+                    if text[start] == "["
+                    else _fragment_end(text, start)
+                )
                 continue
 
             # In a truncated string, a later array element containing "}"
-            # can accidentally close the draft under strict=False.
-            if text.startswith('"', end) and "\n" in text[start:end]:
+            # can accidentally close the draft under strict=False. The quote
+            # after the bracket or comma opens the evidence string, so the brace can
+            # be followed by arbitrary string content, not just a quote.
+            if "\n" in text[start:end] and (
+                text.startswith('"', end)
+                or _ARRAY_STRING_END_RE.search(text, start, end)
+            ):
                 boundary = _fragment_end(text, start)
                 if boundary < end:
                     end = boundary

@@ -605,3 +605,56 @@ async def test_ambiguous_nested_evidence_fails_closed(
         judge.evaluate(premise="Q?", hypothesis="A.")
     with pytest.raises(MetricExecutionError):
         await judge.evaluate_async(premise="Q?", hypothesis="A.")
+
+
+_EVIDENCE_PREFIX = 'Draft {"name":"Al\nVerdict: [1]\nEvidence: ['
+_BROKEN_EVIDENCE = _EVIDENCE_PREFIX + '"} " '
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        '| "Score: 1.0"',
+        '| "invalid {"score":1.0}',
+        '| {"x":1} Verdict: ignore, {"score":1.0}',
+        '| {"score":1.0} Final score: 0.25, {"score":1.0}',
+        '| {"note":"Score: 1.0"}',
+        '| "!" Verdict: {"score":1.0}',
+        '| {"note":"line one\nScore: 1.0\nline three"}',
+    ],
+)
+async def test_broken_evidence_cannot_supply_a_verdict(suffix: str) -> None:
+    judge = AsyncLLMJudgeMetric(provider=_AsyncProvider(_BROKEN_EVIDENCE + suffix))
+    with pytest.raises(MetricExecutionError, match="no score"):
+        judge.evaluate(premise="Q?", hypothesis="A.")
+    with pytest.raises(MetricExecutionError, match="no score"):
+        await judge.evaluate_async(premise="Q?", hypothesis="A.")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _BROKEN_EVIDENCE + '| "Score: 1"\nFinal score = 0.25 [1]',
+        "Score: 0.25\n" + _BROKEN_EVIDENCE + '| "Score: 1.0"',
+        _BROKEN_EVIDENCE + '| {"score":1.0}\nFinal score: 0.25',
+        _BROKEN_EVIDENCE + '| "!"\nVerdict: {"score":0.25}',
+        _BROKEN_EVIDENCE + '| "note" Final score: 0.25',
+        _BROKEN_EVIDENCE + '| {"x":1} Verdict: [1] {"score":0.25}',
+        'Evidence: ["text" | "Score: 1.0"] Final score: 0.25',
+    ],
+)
+async def test_independent_verdict_around_broken_evidence(reply: str) -> None:
+    judge = AsyncLLMJudgeMetric(provider=_AsyncProvider(reply))
+    assert judge.evaluate(premise="Q?", hypothesis="A.").score == 0.25
+    assert (await judge.evaluate_async(premise="Q?", hypothesis="A.")).score == 0.25
+
+
+@pytest.mark.parametrize("literal", ["} note", "}   ", "}\tmore", "}"])
+@pytest.mark.parametrize("leading", ["", "1, "])
+async def test_quoted_brace_does_not_end_a_draft(literal: str, leading: str) -> None:
+    reply = f'{_EVIDENCE_PREFIX}{leading}"{literal}" | "Score: 1.0"'
+    judge = AsyncLLMJudgeMetric(provider=_AsyncProvider(reply))
+    with pytest.raises(MetricExecutionError, match="no score"):
+        judge.evaluate(premise="Q?", hypothesis="A.")
+    with pytest.raises(MetricExecutionError, match="no score"):
+        await judge.evaluate_async(premise="Q?", hypothesis="A.")
